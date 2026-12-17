@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Any
+from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 
 import aiohttp
 import discord
@@ -60,8 +60,18 @@ class KKInstagramCarouselView(discord.ui.View):
 class MediaLinks(commands.Cog):
     """Detects Instagram and X (Twitter) links and reposts them properly."""
 
+    INSTA_SHARE_PATTERN = re.compile(
+        r"(https?://(?:www\.)?instagram\.com/share/(?:(?:p|reel|reels|tv)/)?[A-Za-z0-9_-]+[^\s<>]*)",
+        re.IGNORECASE,
+    )
+
     INSTA_PATTERN = re.compile(
         r"(https?://(?:www\.)?instagram\.com/(?:[A-Za-z0-9_.-]+/)?(p|reel|reels|tv)/([A-Za-z0-9_-]+)[^\s<>]*)",
+        re.IGNORECASE,
+    )
+
+    CANONICAL_URL_PATTERN = re.compile(
+        r'(?:rel=["\']canonical["\'][^>]+href=|property=["\']og:url["\'][^>]+content=)["\']([^"\']+)["\']',
         re.IGNORECASE,
     )
 
@@ -87,7 +97,15 @@ class MediaLinks(commands.Cog):
             await self._handle_x_link(message, original_url)
             return
 
-        # Handle Instagram Links
+        # Handle Instagram /share/ Links first so /share/p/... isn't misparsed as a username
+        share_match = self.INSTA_SHARE_PATTERN.search(message.content)
+        if share_match:
+            share_url = share_match.group(1).rstrip(".,!?)")
+            logger.info("Instagram share link found: %s", share_url)
+            await self._handle_instagram_share_link(message, share_url)
+            return
+
+        # Handle Standard Instagram Links
         insta_match = self.INSTA_PATTERN.search(message.content)
         if insta_match:
             full_url = insta_match.group(1).rstrip(".,!?)")
@@ -97,12 +115,92 @@ class MediaLinks(commands.Cog):
             await self._handle_instagram_link(message, full_url, kind, shortcode)
             return
 
+    def _extract_canonical_insta_url(self, candidate: str) -> str | None:
+        """Return candidate if it is a canonical Instagram post/reel URL (not a /share/ URL)."""
+        if self.INSTA_SHARE_PATTERN.search(candidate):
+            return None
+        match = self.INSTA_PATTERN.search(candidate)
+        return match.group(1).rstrip(".,!?)") if match else None
+
+    async def _resolve_instagram_share_url(self, share_url: str) -> str | None:
+        """Follow Instagram /share/ redirects to recover the canonical /p/ or /reel/ URL."""
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            ),
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        }
+        timeout = aiohttp.ClientTimeout(total=8)
+        current_url = share_url
+
+        try:
+            async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+                for _ in range(5):
+                    async with session.get(current_url, allow_redirects=False) as resp:
+                        location = resp.headers.get("Location")
+                        if not location:
+                            if resp.status == 200:
+                                body = await resp.text()
+                                for meta_match in self.CANONICAL_URL_PATTERN.finditer(body):
+                                    resolved = self._extract_canonical_insta_url(meta_match.group(1))
+                                    if resolved:
+                                        return resolved
+                            break
+
+                        next_url = urljoin(current_url, location)
+                        parsed = urlsplit(next_url)
+
+                        # Recover target path if Instagram bounces through /accounts/login/?next=...
+                        if "/accounts/login" in parsed.path:
+                            next_params = parse_qs(parsed.query).get("next")
+                            if next_params:
+                                login_target = urljoin("https://www.instagram.com", unquote(next_params[0]))
+                                resolved = self._extract_canonical_insta_url(login_target)
+                                if resolved:
+                                    return resolved
+                            break
+
+                        resolved = self._extract_canonical_insta_url(next_url)
+                        if resolved:
+                            return resolved
+
+                        current_url = next_url
+        except Exception as exc:
+            logger.debug("Failed to resolve Instagram share URL %s: %s", share_url, exc)
+
+        return None
+
+    async def _handle_instagram_share_link(self, message: discord.Message, share_url: str) -> None:
+        """Resolve an Instagram /share/ link to its canonical URL, or fall back to kkinstagram."""
+        resolved_url = await self._resolve_instagram_share_url(share_url)
+        if resolved_url:
+            insta_match = self.INSTA_PATTERN.search(resolved_url)
+            if insta_match:
+                kind = insta_match.group(2).lower()
+                shortcode = insta_match.group(3)
+                logger.info("Resolved share link %s -> %s", share_url, resolved_url)
+                await self._handle_instagram_link(message, resolved_url, kind, shortcode)
+                return
+
+        # Fallback: let kkinstagram resolve the /share/ link directly
+        try:
+            fixed_url = re.sub(
+                r"https?://(?:www\.)?instagram\.com",
+                "https://kkinstagram.com",
+                share_url,
+                flags=re.IGNORECASE,
+            )
+            formatted_message = f"[Instagram Post]({fixed_url})\n-# Sent by {message.author.display_name}"
+            await self._repost_and_delete(message, content=formatted_message)
+        except discord.HTTPException as exc:
+            logger.warning("Error processing Instagram share link %s: %s", share_url, exc)
+
     async def _fetch_kkinstagram_media(self, shortcode: str) -> list[str]:
         """Fetch all image slide URLs from kkinstagram / vxinstagram APIs."""
         headers = {"User-Agent": "Discordbot/2.0", "Accept": "application/json"}
         timeout = aiohttp.ClientTimeout(total=6)
-        
-        # Try primary and backup API endpoints used by embed fixers
+
         api_endpoints = [
             f"https://api.vxinstagram.com/p/{shortcode}",
             f"https://kkinstagram.com/api/post/{shortcode}",
@@ -117,7 +215,7 @@ class MediaLinks(commands.Cog):
                         data = await resp.json(content_type=None)
                         if not isinstance(data, dict):
                             continue
-                        
+
                         media_items = data.get("media_extended") or data.get("media") or []
                         slides = []
                         for item in media_items:
@@ -126,12 +224,12 @@ class MediaLinks(commands.Cog):
                                 item_type = item.get("type", "image")
                                 if img_url and item_type in {"image", "photo"}:
                                     slides.append(img_url)
-                        
+
                         if slides:
-                            return slides[:10]
+                            return slides[:20]
                 except Exception as exc:
                     logger.debug("API fetch failed for %s via %s: %s", shortcode, endpoint, exc)
-                    
+
         return []
 
     async def _handle_x_link(self, message: discord.Message, url: str) -> None:
